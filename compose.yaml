@@ -1,0 +1,12 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "${PORT:-18218}:8000"
+    environment:
+      GATEKEEPER_DB_PATH: "${GATEKEEPER_DB_PATH:-/tmp/cuped_gatekeeper.sqlite3}"
+      GATEKEEPER_CONFIG_PATH: "/app/configs/cuped_gates.json"
+      GATEKEEPER_EXPORT_DIR: "${GATEKEEPER_EXPORT_DIR:-/tmp/gatekeeper_exports}"
+    restart: unless-stopped

@@ -1,0 +1,38 @@
+{
+  "gate_profile": "ad_bidding_cuped_v2",
+  "covariate_defaults": {
+    "covariate_name": "pre_7d_rpm",
+    "covariate_version": "v2.1",
+    "transform_mode": "raw",
+    "min_preperiod_samples": 12,
+    "min_covariate_variance": 1e-12
+  },
+  "bootstrap_defaults": {
+    "iterations": 400,
+    "confidence_level": 0.95,
+    "seed": 20261204,
+    "min_arm_samples": 6
+  },
+  "breaker_policy": {
+    "min_negative_lift_trigger": -0.025,
+    "severe_negative_lift_trigger": -0.06,
+    "max_z_score_for_rollback": -1.96,
+    "min_promote_lift": 0.01,
+    "ood_mad_multiplier": 6.5,
+    "ood_max_abs_spend": 50000.0,
+    "max_ood_quarantine_ratio": 0.15,
+    "max_ecpm_drop_ratio": -0.05
+  },
+  "ramp_policy": {
+    "allowed_stages": [
+      "DRAFT",
+      "CANARY_1",
+      "CANARY_5",
+      "CANARY_20",
+      "CANARY_50",
+      "FULL_RELEASE"
+    ],
+    "max_single_step_pct_jump": 45.0,
+    "default_salt": "bid_gatekeeper_salt_4118"
+  }
+}

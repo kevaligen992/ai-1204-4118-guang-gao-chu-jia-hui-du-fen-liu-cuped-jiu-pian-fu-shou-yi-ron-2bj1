@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cuped-gatekeeper"
+version = "0.1.0"
+description = "Ad bidding canary ramp scheduler, CUPED variance reduction evaluator, and negative-lift circuit-breaker gateway"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+cuped-gatekeeper = "cuped_gatekeeper.cli:main"
