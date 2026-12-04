@@ -264,6 +264,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_jour.add_argument("--experiment-id", default=None)
     p_jour.add_argument("--action", default=None)
     p_jour.add_argument("--limit", type=int, default=50)
+
+    p_up = sub.add_parser("ratio-upgrade", help="Raise a ramp ratio with an idempotent cutover receipt")
+    p_up.add_argument("--experiment-id", required=True)
+    p_up.add_argument("--target-pct", required=True, type=float)
+    p_up.add_argument("--requested-at-ts", required=True, type=int)
+    p_up.add_argument("--idempotency-key", required=True)
+    p_up.add_argument("--cutover-policy", default="auto", choices=["auto", "defer", "expedite"])
+    p_up.add_argument("--actor", default="cli_ratio_upgrade")
+    p_up.add_argument("--reason", default="traffic_ratio_increase")
+
+    p_settle = sub.add_parser("settle", help="Settle revenue for an admitted request without regrouping")
+    p_settle.add_argument("--experiment-id", required=True)
+    p_settle.add_argument("--request-key", required=True)
+    p_settle.add_argument("--revenue-amount", required=True, type=float)
+    p_settle.add_argument("--settled-ts", required=True, type=int)
+
+    p_waudit = sub.add_parser("window-audit", help="Reconcile a closed window's immutable grouping and counts")
+    p_waudit.add_argument("--window-id", required=True)
     return parser
 
 
@@ -306,6 +324,29 @@ def main(argv: list[str] | None = None) -> int:
         if args.action:
             qs_parts.append(f"action={args.action}")
         status, body = route_gatekeeper_api("GET", "/api/journal?" + "&".join(qs_parts), None, bundle)
+    elif args.command == "ratio-upgrade":
+        payload = {
+            "experiment_id": args.experiment_id,
+            "target_traffic_pct": args.target_pct,
+            "requested_at_ts": args.requested_at_ts,
+            "idempotency_key": args.idempotency_key,
+            "cutover_policy": args.cutover_policy,
+            "actor": args.actor,
+            "reason": args.reason,
+        }
+        status, body = route_gatekeeper_api("POST", "/api/ramp/ratio-upgrade", payload, bundle)
+    elif args.command == "settle":
+        payload = {
+            "experiment_id": args.experiment_id,
+            "request_key": args.request_key,
+            "revenue_amount": args.revenue_amount,
+            "settled_ts": args.settled_ts,
+        }
+        status, body = route_gatekeeper_api("POST", "/api/ramp/settle", payload, bundle)
+    elif args.command == "window-audit":
+        status, body = route_gatekeeper_api(
+            "GET", f"/api/ramp/window-audit?window_id={args.window_id}", None, bundle
+        )
     else:
         parser.error(f"Unknown command: {args.command}")
         return 2

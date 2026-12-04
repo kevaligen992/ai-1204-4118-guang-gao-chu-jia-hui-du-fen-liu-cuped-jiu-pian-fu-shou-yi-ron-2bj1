@@ -69,12 +69,62 @@ M1 / M2 / M6 ──▶ core.ramp_wal_db
 3. `gatekeeper_journal.apply_verdict` 调用 `canary_ramp_scheduler.freeze_experiment_ramps` 冻结该实验所有 `ACTIVE` 放量窗口。
 4. `gatekeeper_journal` 写入与前一条记录关联的 SHA-256 哈希链审计行，并原子落盘自动回滚指令清单 JSON。
 
-## 5. HTTP 错误码映射
+## 5. 出价比例上调与切流（Ratio Upgrade）
+
+比例上调指把某实验当前生效的 treatment 流量占比调高。核心约束：**已产生结算收入的请求绝不换组**，同时尽量避免把放量目标推迟到窗口收口之后，并且同一分析窗口内不能混入两种比例构成（否则收益差被时间效应拉偏）。
+
+### 5.1 比例纪元（`RatioEpoch`）
+
+每次生效的比例是一条不可变纪元，活跃区间为半开区间 `[start_ts, end_ts)`：
+
+| 字段 | 说明 |
+| --- | --- |
+| `epoch_id` | `window_id + upgrade_id + ratio + start_ts` 的确定性哈希 |
+| `window_id` | 所属放量窗口 |
+| `ratio_pct` | 该纪元生效的 treatment 占比 |
+| `start_ts` / `end_ts` | 半开有效区间；`end_ts` 为空表示仍开放 |
+| `status` | `OPEN` / `SEALED` / `SUPERSEDED` |
+| `upgrade_id` | 由哪次升级创建；初始调度为空 |
+
+请求在**准入时**按“请求键哈希桶 + 当时生效纪元的比例”确定分组，并写入不可变的 `request_assignments`（含 `window_id`、`epoch_id`、`arm`、`ratio_pct`、原始窗口 `effective_end_ts`）。此后无论比例如何上调，该请求的分组与结算归属都不再改写（`STICKY_ADMISSION_GROUP`）。结算把收入记到`admitted_epoch_id`，重复结算按 `(request_key, settled_ts)` 幂等去重。
+
+### 5.2 切流时点决策
+
+`ratio_cutover_planner.plan_cutover` 依输入返回四种 `cutover_mode` 之一：
+
+| 模式 | 触发条件 | 效果 | 目标延迟 |
+| --- | --- | --- | --- |
+| `ADVANCE_UNSTARTED_WINDOW` | 目标窗口尚未开始（无准入流量） | 原地提高 `traffic_pct`，纪元重建 | 0 |
+| `DEFER_TO_SCHEDULED_SUCCESSOR` | 已排好的后继窗口恰在 `end_ts` 开始且其比例已满足目标 | 当前窗口在 `end_ts` 收口，后继到位 | 0 |
+| `EXPEDITE_SPLIT_OPEN_WINDOW` | 窗口车内且无满足目标的后继 | 在切点 `t` 处封窗 `[start, t)`，新建后继 `[t, end)` 承载新比例 | 0 |
+| `DEFER_TO_WINDOW_BOUNDARY` | 显式 `cutover_policy=defer` | 收口到自然边界，新建后继；目标按边界推迟 | `end_ts - t` |
+
+优先级：先看是否存在已满足目标的后继窗口（若有则零延迟收口）；否则默认 `auto` 选择**窗内切点** split（目标不推迟且每窗只有一种比例的请求构成）；仅在显式 `defer` 时才选择推迟到边界。切流依据写入 `receipt` 的 `cutover_mode`、`cutover_ts`、`rationale`。
+
+被切开的旧窗口**保留原 `traffic_pct` 与 `status` 语义**：窗口 `end_ts` 收缩到切点并置为 `COMPLETED`，旧纪元 `SEALED`；从不覆盖历史比例。
+
+### 5.3 幂等与单一生效版本
+
+`RateUpgradeCommand` 以 `idempotency_key` 去重：
+
+- 同一实验 + 同一 key + 相同判定载荷 → 返回 `upgrade_status="REPLAYED"` 的历史回执，不产生第二个生效版本；`requested_at_ts` 变化不影响判定载荷。
+- 同一 key + 不同载荷 → `UPGRADE_ID_CONFLICT`（HTTP 409）。
+- 升级行由 `UNIQUE(experiment_id, idempotency_key)` 约束，窗口/纪元变更与回执写入在同一 `BEGIN IMMEDIATE` 事务内完成；并发提交中恰有一次 `APPLIED`，其余为 `REPLAYED`；中断恢复后重试读到同一回执。
+
+### 5.4 关闭窗口审计
+
+`audit_window_closure` 只读重算窗口的准入分组、结算计数与纪元快照，保证升级前已结束窗口的归属与计数原样可核对：`ratio_overridden_by_upgrade=false` 且 `assignment_counts`/`accounted_total` 与升级前一致；若被后续升级改写则返回 `UPGRADE_OVERRODE_CLOSED_WINDOW` 供排查。
+
+## 6. HTTP 错误码映射
 
 | 错误码 | HTTP 状态 | 触发场景 |
 | --- | --- | --- |
 | `RAMP_WINDOW_OVERLAP` | 409 Conflict | 同策略族放量时间窗重叠或重复窗口 ID |
 | `STALE_ROLLOUT_VERSION` | 409 Conflict | 放量状态迁移提交过期乐观锁版本号 |
+| `UPGRADE_ID_CONFLICT` | 409 Conflict | 幂等键被复用于不同载荷的比例上调 |
+| `RATIO_NOT_INCREASE` | 409 Conflict | 目标比例未严格高于当前生效比例 |
+| `WINDOW_STATE_INVALID` | 409 Conflict | 比例上调找不到开放/待开窗口，或审计窗口不存在 |
+| `ASSIGNMENT_NOT_FOUND` | 422 Unprocessable Entity | 结算未准入的请求键 |
 | `PREPERIOD_LEAKAGE` | 422 Unprocessable Entity | 实验期样本或实验组结果混入 pre-period $\theta$ 拟合 |
 | `BREAKER_THRESHOLD_INVALID` | 422 Unprocessable Entity | 熔断阈值配置违反单调性或符号约束 |
 | `INVALID_REQUEST` | 400 Bad Request | 请求缺少必填字段或数值类型非法 |

@@ -56,4 +56,18 @@ docker compose up --build
 - `GET /api/ramp/schedule` / `POST /api/ramp/schedule`：查询或注册分阶段放量窗口计划
 - `POST /api/cuped/evaluate`：执行 pre-period $\theta$ 拟合、CUPED 纠偏、分层 Bootstrap CI、异常隔离、熔断判断与跨模块状态联动
 - `GET /api/ramp/transition` / `POST /api/ramp/transition`：读取放量状态快照或提交带乐观锁版本号的阶段迁移
+- `POST /api/ramp/ratio-upgrade`：比例上调，返回幂等回执（切流模式、切点、封窗计数、是否推迟目标）
+- `POST /api/ramp/settle`：结算请求收入，保持准入分组不变（按请求键 + 结算时间戳幂等）
+- `GET /api/ramp/assignment`：查询请求键的粘性准入归组（窗口 / 纪元 / 臂）
+- `GET /api/ramp/window-audit`：只读核对已结束窗口的归组与计数，确认未被新比例覆盖
 - `GET /api/journal`：查询裁决审计日志并校验 SHA-256 哈希链完整性
+
+## 比例上调与切流
+
+`POST /api/ramp/ratio-upgrade`（CLI：`ratio-upgrade`）在窗口内以切点封窗、新建后继窗口承载新比例，目标不推迟且每个窗口只有一种请求构成；已结算与在途请求按准入时的窗口/纪元/臂粘性归组，绝不换组。存在满足目标的已排后继时零延迟收口；仅在显式 `cutover_policy=defer` 时推迟到边界。幂等键保证中断恢复与并发提交只落一个生效版本。详见 [docs/SPEC.md](docs/SPEC.md#5-出价比例上调与切流ratio-upgrade)。
+
+```bash
+PYTHONPATH=src python3 -m cuped_gatekeeper.cli ratio-upgrade \
+  --experiment-id exp_bid_ocpx_001 --target-pct 20 \
+  --requested-at-ts 1764808000 --idempotency-key up-20261204-01
+```

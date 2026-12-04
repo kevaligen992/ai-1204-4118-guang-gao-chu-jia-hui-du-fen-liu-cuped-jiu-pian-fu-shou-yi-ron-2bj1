@@ -54,6 +54,30 @@ class BreakerThresholdError(GatekeeperError):
     code = "BREAKER_THRESHOLD_INVALID"
 
 
+class UpgradeIdConflictError(GatekeeperError):
+    """Raised when an idempotency key is reused for a different ratio-upgrade payload (TRAP-56)."""
+
+    code = "UPGRADE_ID_CONFLICT"
+
+
+class WindowStateError(GatekeeperError):
+    """Raised when a ratio upgrade targets a window that is not open/ACTIVE for cutover (TRAP-55)."""
+
+    code = "WINDOW_STATE_INVALID"
+
+
+class RatioIncreaseError(GatekeeperError):
+    """Raised when a ratio upgrade does not increase the currently effective traffic ratio."""
+
+    code = "RATIO_NOT_INCREASE"
+
+
+class AssignmentNotFoundError(GatekeeperError):
+    """Raised when settling revenue for a request that was never admitted to the experiment."""
+
+    code = "ASSIGNMENT_NOT_FOUND"
+
+
 def utc_now_iso() -> str:
     """Return an ISO-8601 UTC timestamp with second precision."""
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
@@ -175,6 +199,68 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         entry_hash TEXT NOT NULL,
         payload_json TEXT NOT NULL,
         created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS ramp_ratio_epochs (
+        epoch_id TEXT PRIMARY KEY,
+        experiment_id TEXT NOT NULL,
+        strategy_family TEXT NOT NULL,
+        window_id TEXT NOT NULL,
+        ratio_pct REAL NOT NULL,
+        start_ts INTEGER NOT NULL,
+        end_ts INTEGER,
+        status TEXT NOT NULL,
+        upgrade_id TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE (window_id, start_ts)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_ratio_epochs_window
+    ON ramp_ratio_epochs (window_id, start_ts)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS ramp_ratio_upgrades (
+        upgrade_id TEXT PRIMARY KEY,
+        experiment_id TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        cutover_mode TEXT NOT NULL,
+        previous_ratio_pct REAL NOT NULL,
+        new_ratio_pct REAL NOT NULL,
+        cutover_ts INTEGER NOT NULL,
+        sealed_window_id TEXT,
+        sealed_epoch_id TEXT,
+        sealed_window_counts_json TEXT NOT NULL,
+        successor_window_id TEXT,
+        successor_epoch_id TEXT,
+        affected_in_flight_assignments INTEGER NOT NULL,
+        in_flight_policy TEXT NOT NULL,
+        requested_at_ts INTEGER NOT NULL,
+        actor TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE (experiment_id, idempotency_key)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS request_assignments (
+        experiment_id TEXT NOT NULL,
+        request_key TEXT NOT NULL,
+        window_id TEXT NOT NULL,
+        epoch_id TEXT NOT NULL,
+        bucket_id INTEGER NOT NULL,
+        arm TEXT NOT NULL,
+        ratio_pct REAL NOT NULL,
+        admitted_ts INTEGER NOT NULL,
+        effective_end_ts INTEGER NOT NULL DEFAULT 0,
+        revenue_settled INTEGER NOT NULL DEFAULT 0,
+        revenue_amount REAL NOT NULL DEFAULT 0.0,
+        settlement_ts INTEGER,
+        settled_epoch_id TEXT,
+        settlement_count INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (experiment_id, request_key)
     )
     """,
 )

@@ -15,7 +15,11 @@ from urllib.parse import parse_qs, urlparse
 
 from cuped_gatekeeper.bootstrap_ci_engine.contracts import BootstrapConfig
 from cuped_gatekeeper.bootstrap_ci_engine.service import BootstrapCIEngineService
-from cuped_gatekeeper.canary_ramp_scheduler.contracts import RampPlanSpec, RampWindow
+from cuped_gatekeeper.canary_ramp_scheduler.contracts import (
+    RatioUpgradeCommand,
+    RampPlanSpec,
+    RampWindow,
+)
 from cuped_gatekeeper.canary_ramp_scheduler.service import CanaryRampSchedulerService
 from cuped_gatekeeper.core.ramp_wal_db import (
     GatekeeperError,
@@ -45,6 +49,10 @@ API_ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/cuped/evaluate", "summary": "Run CUPED + bootstrap CI + breaker + propagation"},
     {"method": "GET", "path": "/api/ramp/transition", "summary": "Read rollout stage snapshot and history"},
     {"method": "POST", "path": "/api/ramp/transition", "summary": "Execute optimistic-locked rollout transition"},
+    {"method": "POST", "path": "/api/ramp/ratio-upgrade", "summary": "Raise a ramp ratio with idempotent cutover and sticky in-flight grouping"},
+    {"method": "POST", "path": "/api/ramp/settle", "summary": "Settle request revenue without regrouping the admission"},
+    {"method": "GET", "path": "/api/ramp/assignment", "summary": "Inspect the sticky admission grouping for a request key"},
+    {"method": "GET", "path": "/api/ramp/window-audit", "summary": "Reconcile a closed window's immutable grouping and counts"},
     {"method": "GET", "path": "/api/journal", "summary": "Query hash-chained gatekeeper verdict journal"},
 )
 
@@ -263,6 +271,32 @@ def _handle_transition_post(payload: dict[str, Any], bundle: GatekeeperServiceBu
     return HTTPStatus.OK, {"transition": receipt.to_dict()}
 
 
+def _handle_ratio_upgrade_post(
+    payload: dict[str, Any], bundle: GatekeeperServiceBundle
+) -> tuple[int, dict[str, Any]]:
+    command = RatioUpgradeCommand(
+        experiment_id=str(payload["experiment_id"]),
+        target_traffic_pct=float(payload["target_traffic_pct"]),
+        requested_at_ts=int(payload["requested_at_ts"]),
+        idempotency_key=str(payload["idempotency_key"]),
+        actor=str(payload.get("actor", "api_ratio_upgrade")),
+        reason=str(payload.get("reason", "traffic_ratio_increase")),
+        cutover_policy=str(payload.get("cutover_policy", "auto")),
+    )
+    receipt = bundle.ramp_scheduler.upgrade_ratio(command)
+    return HTTPStatus.OK, {"receipt": receipt.to_dict()}
+
+
+def _handle_settle_post(payload: dict[str, Any], bundle: GatekeeperServiceBundle) -> tuple[int, dict[str, Any]]:
+    record = bundle.ramp_scheduler.settle_revenue(
+        str(payload["experiment_id"]),
+        str(payload["request_key"]),
+        revenue_amount=float(payload["revenue_amount"]),
+        settled_ts=int(payload["settled_ts"]),
+    )
+    return HTTPStatus.OK, {"assignment": record.to_dict()}
+
+
 def route_gatekeeper_api(
     method: str,
     raw_path: str,
@@ -323,6 +357,37 @@ def route_gatekeeper_api(
                 return _handle_transition_post(payload, bundle)
             return HTTPStatus.METHOD_NOT_ALLOWED, {"error": "METHOD_NOT_ALLOWED"}
 
+        if path == "/api/ramp/ratio-upgrade":
+            if verb == "POST":
+                return _handle_ratio_upgrade_post(payload, bundle)
+            return HTTPStatus.METHOD_NOT_ALLOWED, {"error": "METHOD_NOT_ALLOWED"}
+
+        if path == "/api/ramp/settle":
+            if verb == "POST":
+                return _handle_settle_post(payload, bundle)
+            return HTTPStatus.METHOD_NOT_ALLOWED, {"error": "METHOD_NOT_ALLOWED"}
+
+        if path == "/api/ramp/assignment":
+            if verb == "GET":
+                exp_id = query.get("experiment_id", [None])[0]
+                request_key = query.get("request_key", [None])[0]
+                if not exp_id or not request_key:
+                    return HTTPStatus.BAD_REQUEST, {"error": "MISSING_ASSIGNMENT_KEY"}
+                record = bundle.ramp_scheduler.get_assignment(exp_id, request_key)
+                if record is None:
+                    return HTTPStatus.NOT_FOUND, {"error": "ASSIGNMENT_NOT_FOUND"}
+                return HTTPStatus.OK, {"assignment": record.to_dict()}
+            return HTTPStatus.METHOD_NOT_ALLOWED, {"error": "METHOD_NOT_ALLOWED"}
+
+        if path == "/api/ramp/window-audit":
+            if verb == "GET":
+                window_id = query.get("window_id", [None])[0]
+                if not window_id:
+                    return HTTPStatus.BAD_REQUEST, {"error": "MISSING_WINDOW_ID"}
+                audit = bundle.ramp_scheduler.audit_window_closure(window_id)
+                return HTTPStatus.OK, {"audit": audit.to_dict()}
+            return HTTPStatus.METHOD_NOT_ALLOWED, {"error": "METHOD_NOT_ALLOWED"}
+
         if path == "/api/journal":
             if verb == "GET":
                 exp_id = query.get("experiment_id", [None])[0]
@@ -341,7 +406,14 @@ def route_gatekeeper_api(
 
         return HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND", "path": path}
     except GatekeeperError as exc:
-        status = HTTPStatus.CONFLICT if exc.code in {"RAMP_WINDOW_OVERLAP", "STALE_ROLLOUT_VERSION"} else HTTPStatus.UNPROCESSABLE_ENTITY
+        conflict_codes = {
+            "RAMP_WINDOW_OVERLAP",
+            "STALE_ROLLOUT_VERSION",
+            "UPGRADE_ID_CONFLICT",
+            "RATIO_NOT_INCREASE",
+            "WINDOW_STATE_INVALID",
+        }
+        status = HTTPStatus.CONFLICT if exc.code in conflict_codes else HTTPStatus.UNPROCESSABLE_ENTITY
         return status, {"error": exc.code, "message": exc.message, "details": exc.details}
     except (KeyError, ValueError, TypeError) as exc:
         return HTTPStatus.BAD_REQUEST, {"error": "INVALID_REQUEST", "message": str(exc)}

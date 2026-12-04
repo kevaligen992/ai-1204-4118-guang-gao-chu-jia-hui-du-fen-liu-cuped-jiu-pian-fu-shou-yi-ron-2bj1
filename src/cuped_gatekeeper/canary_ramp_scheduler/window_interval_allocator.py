@@ -131,6 +131,22 @@ def compute_bucket_id(request_key: str, experiment_id: str, salt: str, total_buc
     return raw_int % total_buckets
 
 
+def resolve_arm_for_bucket(bucket_id: int, traffic_pct: float, total_buckets: int = 10000) -> str:
+    """Map a fixed admission bucket to treatment/control/holdout for one effective ratio.
+
+    The bucket is computed once from the request key; only the ratio cutoffs depend on
+    the effective epoch, so two requests admitted under different ratios may map to
+    different arms while each keeps its own immutable admission grouping.
+    """
+    treatment_cutoff = int(round((traffic_pct / 100.0) * total_buckets))
+    control_cutoff = min(total_buckets, treatment_cutoff * 2)
+    if bucket_id < treatment_cutoff:
+        return "treatment"
+    if bucket_id < control_cutoff:
+        return "control"
+    return "holdout"
+
+
 def assign_traffic_arm(
     request_key: str,
     experiment_id: str,
@@ -156,16 +172,7 @@ def assign_traffic_arm(
             traffic_pct=0.0,
         )
 
-    # Split active traffic_pct symmetrically between treatment and matched control when <= 50%,
-    # or allocate [0, treatment_cutoff) to treatment and remainder to control.
-    treatment_cutoff = int(round(active_window.traffic_pct * 100.0))
-    control_cutoff = min(10000, treatment_cutoff * 2)
-    if bucket_id < treatment_cutoff:
-        arm = "treatment"
-    elif bucket_id < control_cutoff:
-        arm = "control"
-    else:
-        arm = "holdout"
+    arm = resolve_arm_for_bucket(bucket_id, active_window.traffic_pct, total_buckets=10000)
     return TrafficAllocation(
         experiment_id=experiment_id,
         request_key=request_key,
